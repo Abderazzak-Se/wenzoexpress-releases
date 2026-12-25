@@ -1,0 +1,78 @@
+# One time only (Dec 25, 2026): NEW signing keys for WenzoExpress (WenzoDelivery) and WenzoManager.
+# Their code repos were public for a few days with the old keys inside, so the old keys are retired.
+# WenzoFood and WenzoStore keep their keys: this file never touches them.
+# For each of the two apps it:
+#   1) makes a key with a long random password (never printed),
+#   2) saves the key file + password on the branch "key-backup" of the app's PRIVATE repo, reads them back and
+#      opens the key with them (they are then moved to the private repo wenzo-keys and the branch is removed),
+#   3) only then puts KEYSTORE_BASE64, KEYSTORE_PASSWORD and KEY_ALIAS in the app's releases repo secrets.
+# An app whose secret was already changed after NOT_BEFORE is skipped, so a second run never makes a second key.
+
+name: New keys for Express and Manager (once)
+
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/rotate-keys.yml']
+
+concurrency:
+  group: make-keys
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  NOT_BEFORE: '2026-12-25T11:42:00Z'
+
+jobs:
+  rotate:
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ secrets.SOURCE_TOKEN }}
+    steps:
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Make, back up, check, then switch
+        run: |
+          set -eo pipefail
+          fail() { echo "::error title=$1::$2"; exit 1; }
+          one() {
+            APP=$1; NAME=$2; REL="Abderazzak-Se/$APP-releases"; SRC="Abderazzak-Se/$NAME"; ALIAS="$APP"
+            [ "$(gh api "repos/$SRC" -q .private)" = "true" ] || fail "Not private" "$NAME is not private, nothing was made"
+            AT=$(gh secret list --repo "$REL" --json name,updatedAt -q '.[] | select(.name=="KEYSTORE_BASE64") | .updatedAt') || fail "Token" "Cannot read the secrets of $REL"
+            if [ -n "$AT" ] && [ "$(date -d "$AT" +%s)" -ge "$(date -d "$NOT_BEFORE" +%s)" ]; then echo "$NAME already has its new key."; return 0; fi
+            KS="$RUNNER_TEMP/$APP.jks"; TXT="$RUNNER_TEMP/$APP.txt"
+            if gh api "repos/$SRC/git/ref/heads/key-backup" > /dev/null 2>&1; then
+              fail "Backup branch" "key-backup already exists in $NAME: an earlier run stopped halfway, look at it first"
+            fi
+            PASS=$(openssl rand -base64 64 | tr -dc 'A-Za-z0-9' | cut -c1-32)
+            [ "${#PASS}" -eq 32 ] || fail "Password" "could not make one"
+            echo "::add-mask::$PASS"
+            keytool -genkeypair -keystore "$KS" -storetype PKCS12 -keyalg RSA -keysize 2048 -validity 10000 \
+              -alias "$ALIAS" -storepass "$PASS" -keypass "$PASS" -dname "CN=$NAME, O=Wenzo, C=DZ" > /dev/null 2>&1
+            printf 'Signing key of %s (made %s, replaces the key of 2026-12-21)\nfile: %s-upload.jks\nalias: %s\npassword: %s\n' \
+              "$NAME" "$(date -u +%F)" "$APP" "$ALIAS" "$PASS" > "$TXT"
+            # backup first, on a branch of its own that shares no history with the code
+            B1=$(base64 -w0 "$KS" | jq -Rs '{content:., encoding:"base64"}' | gh api "repos/$SRC/git/blobs" --input - -q .sha) || fail "Token" "Cannot write in $NAME"
+            B2=$(base64 -w0 "$TXT" | jq -Rs '{content:., encoding:"base64"}' | gh api "repos/$SRC/git/blobs" --input - -q .sha) || fail "Token" "Cannot write in $NAME"
+            T=$(jq -n --arg a "$B1" --arg b "$B2" --arg p "$APP" '{tree:[{path:($p+"-upload.jks"),mode:"100644",type:"blob",sha:$a},{path:($p+"-key.txt"),mode:"100644",type:"blob",sha:$b}]}' | gh api "repos/$SRC/git/trees" --input - -q .sha)
+            C=$(jq -n --arg t "$T" --arg n "$NAME" '{message:("Backup of the new signing key of "+$n), tree:$t, parents:[]}' | gh api "repos/$SRC/git/commits" --input - -q .sha)
+            gh api "repos/$SRC/git/refs" -f ref=refs/heads/key-backup -f sha="$C" > /dev/null || fail "Token" "Cannot make the backup branch in $NAME"
+            # read the backup back and open the key with it
+            gh api "repos/$SRC/contents/$APP-upload.jks?ref=key-backup" -q .content | base64 -d -i > "$KS.back"
+            P2=$(gh api "repos/$SRC/contents/$APP-key.txt?ref=key-backup" -q .content | base64 -d -i | sed -n 's/^password: //p')
+            cmp -s "$KS" "$KS.back" && keytool -list -keystore "$KS.back" -storepass "$P2" -alias "$ALIAS" > /dev/null 2>&1 || fail "Backup" "The backup of $NAME does not open, the old key is still in place"
+            # switch the build to the new key
+            base64 -w0 "$KS.back" | gh secret set KEYSTORE_BASE64 --repo "$REL" || fail "Token" "Cannot set secrets in $REL"
+            printf '%s' "$P2" | gh secret set KEYSTORE_PASSWORD --repo "$REL" || fail "Token" "KEYSTORE_PASSWORD not set in $REL: set it from the backup"
+            printf '%s' "$ALIAS" | gh secret set KEY_ALIAS --repo "$REL" || fail "Token" "KEY_ALIAS not set in $REL: set it from the backup"
+            # fingerprints are public (they are inside every APK)
+            FP=$(keytool -list -v -keystore "$KS" -storepass "$PASS" -alias "$ALIAS" 2>/dev/null | sed -n 's/^.*SHA256: //p' | head -1 | tr -d ':' | tr 'A-F' 'a-f')
+            rm -f "$KS" "$KS.back" "$TXT"
+            echo "::notice title=New key ready::$NAME $FP"
+          }
+          one wenzoexpress WenzoExpress
+          one wenzomanager WenzoManager
